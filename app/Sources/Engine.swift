@@ -47,6 +47,12 @@ final class RemoteEngine: ObservableObject {
     @Published var gattRunning = false
     @Published var gattEventCount = 0
     @Published var lastGATTEvent = "—"
+    @Published var competitors: [VoiceCompetitor] = []
+    @Published var voiceGuardState: VoiceGuardState = .waiting
+    @Published var guardBusy = false
+    @Published var lastGuardAction = "—"
+    @Published var guardAuto = UserDefaults.standard.bool(forKey: "GVTVVoiceGuardAuto")
+    @Published var resetBluetoothOnForce = (UserDefaults.standard.object(forKey: "GVTVVoiceGuardResetBluetooth") as? Bool) ?? true
 
     private var hid: HIDController?
     private var pressed: Set<String> = []
@@ -61,6 +67,9 @@ final class RemoteEngine: ObservableObject {
     private var voiceLog: VoiceLogMonitor?
     private var gattSeen = false
     private var didPromptPermissions = false
+    private var guardTimer: Timer?
+    private var lastAutoGuardAt = Date.distantPast
+    private var resettingBluetooth = false
 
     var voiceButtonID: String {
         RemoteButtons.canonical(config.voice.button)
@@ -77,6 +86,7 @@ final class RemoteEngine: ObservableObject {
     deinit {
         permissionTimer?.invalidate()
         uptimeTimer?.invalidate()
+        guardTimer?.invalidate()
         voiceLog?.stop()
         hid?.stop()
     }
@@ -117,6 +127,7 @@ final class RemoteEngine: ObservableObject {
         hid = controller
         startVoiceLogMonitor()
         isRunning = true
+        refreshVoiceGuard()
         startedAt = Date()
         uptime = 0
         statusMessage = "正在运行"
@@ -144,6 +155,7 @@ final class RemoteEngine: ObservableObject {
         startedAt = nil
         statusMessage = "已停止"
         addLog("映射服务已停止")
+        refreshVoiceGuard()
     }
 
     func toggleRunning() {
@@ -154,6 +166,142 @@ final class RemoteEngine: ObservableObject {
         let wasRunning = isRunning
         stop()
         if wasRunning { start() }
+    }
+
+    // MARK: - voice guard
+
+    func setGuardAuto(_ on: Bool) {
+        guardAuto = on
+        UserDefaults.standard.set(on, forKey: "GVTVVoiceGuardAuto")
+        if on { refreshVoiceGuard() }
+    }
+
+    func setResetBluetoothOnForce(_ on: Bool) {
+        resetBluetoothOnForce = on
+        UserDefaults.standard.set(on, forKey: "GVTVVoiceGuardResetBluetooth")
+    }
+
+    /// 扫描语音通道占用者并刷新“管控度”。
+    /// 自动守护只在服务运行且检测到已知占用者时触发，并做 10 秒限频，避免
+    /// 某个进程反复拉起时把机器打成进程启动风暴。
+    func refreshVoiceGuard() {
+        let found = VoiceGuard.scan()
+        if found != competitors { competitors = found }
+
+        let next: VoiceGuardState
+        if !gattRunning {
+            next = .monitorDown
+        } else if !found.isEmpty {
+            next = .compromised
+        } else if isRunning {
+            next = .controlled
+        } else {
+            next = .waiting
+        }
+        if next != voiceGuardState { voiceGuardState = next }
+
+        guard guardAuto, isRunning, !guardBusy, !found.isEmpty else { return }
+        if Date().timeIntervalSince(lastAutoGuardAt) < 10 { return }
+        lastAutoGuardAt = Date()
+        addLog("语音管控：检测到 \(found.map(\.name).joined(separator: "、"))，自动夺回")
+        forceReleaseVoiceChannel(automatic: true)
+    }
+
+    /// 强制释放语音通道：结束已知占用进程，重启本 App 的 GATT 监听和麦克风桥，
+    /// 可选重置蓝牙以清掉残留的 GATT 会话。不会杀系统进程/输入法/无关 App。
+    func forceReleaseVoiceChannel(automatic: Bool = false) {
+        guard !guardBusy, !resettingBluetooth else { return }
+        guardBusy = true
+
+        let found = VoiceGuard.scan()
+        competitors = found
+        let names = found.isEmpty ? "未发现已知占用进程" : found.map { "\($0.name)(\($0.pid))" }.joined(separator: "、")
+        let shouldResetBluetooth = resetBluetoothOnForce && !automatic
+        lastGuardAction = automatic ? "自动夺回中…" : "强制释放中…"
+        addLog("语音管控：开始强制释放（\(names)）")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failed: [String] = []
+            for competitor in found {
+                if !VoiceGuard.terminate(competitor) {
+                    failed.append("\(competitor.name)(\(competitor.pid))")
+                }
+            }
+            let agentResult = VoiceGuard.disableMesoAgents()
+            let bridgeResult = VoiceGuard.restartBridge()
+            usleep(400_000)
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.isRunning {
+                    self.restartVoiceMonitorOnly()
+                } else {
+                    self.start()
+                }
+                self.addLog("语音管控：\(agentResult)；\(bridgeResult)")
+                if failed.isEmpty {
+                    self.lastGuardAction = "已结束 \(found.count) 个占用进程；\(bridgeResult)"
+                } else {
+                    let failedText = failed.joined(separator: "、")
+                    self.lastGuardAction = "已结束 \(found.count - failed.count)/\(found.count) 个；失败：\(failedText)（root helper 需管理员）"
+                    self.addLog("语音管控：\(failedText) 未能结束（可能是 root LaunchDaemon）", isError: true)
+                }
+
+                if shouldResetBluetooth {
+                    self.resetBluetoothAndReconnect(keepBusy: true)
+                } else {
+                    self.guardBusy = false
+                    self.refreshVoiceGuard()
+                    self.addLog("语音管控：强制释放完成（未重置蓝牙）")
+                }
+            }
+        }
+    }
+
+    func restartVoiceMonitorOnly() {
+        voiceLog?.stop()
+        voiceLog = nil
+        gattRunning = false
+        if isRunning { startVoiceLogMonitor() }
+        addLog("语音管控：语音监听已重启")
+        refreshVoiceGuard()
+    }
+
+    func resetBluetoothNow() {
+        resetBluetoothAndReconnect(keepBusy: false)
+    }
+
+    private func resetBluetoothAndReconnect(keepBusy: Bool) {
+        guard !resettingBluetooth else { return }
+        resettingBluetooth = true
+        if !keepBusy { guardBusy = true }
+        lastGuardAction = "正在重置蓝牙…"
+        addLog("语音管控：重置蓝牙（会短暂断开蓝牙耳机/遥控器）")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let poweredOff = BluetoothPower.setPowered(false)
+            usleep(800_000)
+            let poweredOn = BluetoothPower.setPowered(true)
+            usleep(2_000_000)
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.resettingBluetooth = false
+                if !poweredOff || !poweredOn {
+                    self.addLog("语音管控：蓝牙重置未完全成功（off=\(poweredOff), on=\(poweredOn)）", isError: true)
+                }
+                if self.isRunning {
+                    self.reconnect()
+                } else {
+                    self.start()
+                }
+                self.lastGuardAction = poweredOn ? "蓝牙已重置，遥控器重连中" : "蓝牙重置失败"
+                self.guardBusy = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.refreshVoiceGuard()
+                }
+            }
+        }
     }
 
     // MARK: - device / reports
@@ -655,6 +803,9 @@ final class RemoteEngine: ObservableObject {
         uptimeTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, let startedAt = self.startedAt else { return }
             self.uptime = Date().timeIntervalSince(startedAt)
+        }
+        guardTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.refreshVoiceGuard()
         }
     }
 

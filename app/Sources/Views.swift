@@ -8,11 +8,12 @@ struct ContentView: View {
     @State private var tab: Tab = .status
 
     enum Tab: String, CaseIterable, Identifiable {
-        case status, mapping, test, settings
+        case status, voice, mapping, test, settings
         var id: String { rawValue }
         var title: String {
             switch self {
             case .status: return "运行状态"
+            case .voice: return "语音管控"
             case .mapping: return "按键映射"
             case .test: return "按键测试"
             case .settings: return "设置"
@@ -21,6 +22,7 @@ struct ContentView: View {
         var icon: String {
             switch self {
             case .status: return "gauge.with.dots.needle.50percent"
+            case .voice: return "shield.lefthalf.filled"
             case .mapping: return "keyboard"
             case .test: return "waveform"
             case .settings: return "gearshape"
@@ -48,6 +50,11 @@ struct ContentView: View {
         .onAppear {
             NSApp.activate(ignoringOtherApps: true)
             if !engine.isRunning { engine.start() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gvtvShowVoiceGuard)) { _ in
+            tab = .voice
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.windows.first?.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -124,6 +131,7 @@ struct ContentView: View {
     private var content: some View {
         switch tab {
         case .status: StatusView()
+        case .voice: VoiceGuardView()
         case .mapping: MappingView()
         case .test: TestView()
         case .settings: SettingsView()
@@ -139,6 +147,7 @@ struct StatusView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                VoiceGuardSummaryCard()
                 HStack(alignment: .top, spacing: 16) {
                     statusCard
                     permissionsCard
@@ -272,6 +281,348 @@ struct StatusView: View {
                 }
             }
         }
+    }
+}
+
+
+// MARK: - Voice guard
+
+extension VoiceGuardState {
+    var tint: Color {
+        switch self {
+        case .controlled: return .green
+        case .compromised: return .red
+        case .monitorDown: return .orange
+        case .waiting: return .secondary
+        }
+    }
+}
+
+struct VoiceGuardSummaryCard: View {
+    @EnvironmentObject var engine: RemoteEngine
+    @State private var showForceConfirm = false
+
+    var body: some View {
+        Card {
+            HStack(alignment: .top, spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(engine.voiceGuardState.tint.opacity(0.15))
+                        .frame(width: 54, height: 54)
+                    Image(systemName: engine.voiceGuardState.menuIcon)
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundColor(engine.voiceGuardState.tint)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("语音通道所有权")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        Text("实时管控")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(engine.voiceGuardState.tint.opacity(0.12)))
+                            .foregroundColor(engine.voiceGuardState.tint)
+                    }
+                    Text(engine.voiceGuardState.title)
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(engine.voiceGuardState.detail)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 7) {
+                    Button("打开语音管控") {
+                        NotificationCenter.default.post(name: .gvtvShowVoiceGuard, object: nil)
+                    }
+                    .buttonStyle(.bordered)
+                    if !engine.competitors.isEmpty {
+                        Text("\(engine.competitors.count) 个已知占用进程")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.red)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 18) {
+                Label(engine.gattRunning ? "GATT 监听中" : "GATT 未运行",
+                      systemImage: engine.gattRunning ? "dot.radiowaves.left.and.right" : "wifi.slash")
+                    .foregroundColor(engine.gattRunning ? .green : .orange)
+                Label("语音事件 \(engine.gattEventCount)", systemImage: "waveform")
+                    .foregroundColor(.secondary)
+                if !engine.competitors.isEmpty {
+                    Label(engine.competitors.map(\.name).joined(separator: "、"),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red)
+                }
+                Spacer()
+                Button {
+                    showForceConfirm = true
+                } label: {
+                    Label("强制释放语音通道", systemImage: "bolt.shield.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(engine.guardBusy)
+            }
+            .font(.system(size: 11))
+        }
+        .alert("强制释放语音通道？", isPresented: $showForceConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("强制释放", role: .destructive) {
+                engine.forceReleaseVoiceChannel()
+            }
+        } message: {
+            Text(forceMessage)
+        }
+    }
+
+    private var forceMessage: String {
+        var text = "将结束 Meso / MesoHelper 等已知语音占用进程，重启本 App 的 GATT 监听和麦克风桥。"
+        if engine.resetBluetoothOnForce {
+            text += " 同时重置蓝牙，会短暂断开蓝牙耳机和遥控器；首次使用会请求蓝牙权限。"
+        }
+        text += " 不会结束系统进程、输入法或其他无关 App。"
+        return text
+    }
+}
+
+struct VoiceGuardView: View {
+    @EnvironmentObject var engine: RemoteEngine
+    @State private var showForceConfirm = false
+    @State private var showResetConfirm = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                heroCard
+                statsGrid
+                competitorsCard
+                controlCard
+                explanationCard
+            }
+            .padding(20)
+        }
+        .alert("强制释放语音通道？", isPresented: $showForceConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("强制释放", role: .destructive) {
+                engine.forceReleaseVoiceChannel()
+            }
+        } message: {
+            Text(forceMessage)
+        }
+        .alert("重置蓝牙并重连？", isPresented: $showResetConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("重置蓝牙", role: .destructive) {
+                engine.resetBluetoothNow()
+            }
+        } message: {
+            Text("会关闭再打开 Mac 蓝牙，约 2–3 秒；蓝牙耳机和遥控器会短暂断开，随后自动重连。")
+        }
+    }
+
+    private var heroCard: some View {
+        Card {
+            HStack(alignment: .top, spacing: 18) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(engine.voiceGuardState.tint.opacity(0.14))
+                        .frame(width: 84, height: 84)
+                    Image(systemName: engine.voiceGuardState.menuIcon)
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundColor(engine.voiceGuardState.tint)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("VOICE CHANNEL OWNERSHIP")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .tracking(1.2)
+                        .foregroundColor(.secondary)
+                    Text(engine.voiceGuardState.title)
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
+                    Text(engine.voiceGuardState.detail)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 8) {
+                    Button {
+                        showForceConfirm = true
+                    } label: {
+                        Label("强制释放语音通道", systemImage: "bolt.shield.fill")
+                            .frame(minWidth: 170)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.large)
+                    .disabled(engine.guardBusy)
+
+                    Text(engine.guardBusy ? "正在处理…" : "结束占用进程 + 重启本 App 语音栈")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Text(engine.lastGuardAction)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 20) {
+                Label(engine.gattRunning ? "GATT 0x003F 监听中" : "GATT 监听未运行",
+                      systemImage: engine.gattRunning ? "dot.radiowaves.left.and.right" : "wifi.slash")
+                    .foregroundColor(engine.gattRunning ? .green : .orange)
+                Label(engine.deviceConnected ? "遥控器在线" : "遥控器未连接",
+                      systemImage: engine.deviceConnected ? "checkmark.circle.fill" : "circle.dashed")
+                    .foregroundColor(engine.deviceConnected ? .green : .secondary)
+                Label("语音事件 \(engine.gattEventCount)", systemImage: "waveform")
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(engine.lastGATTEvent)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 11))
+        }
+    }
+
+    private var statsGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
+            StatTile(title: "GATT 监听", value: engine.gattRunning ? "运行中" : "未运行")
+            StatTile(title: "语音事件", value: "\(engine.gattEventCount)")
+            StatTile(title: "已知占用进程", value: "\(engine.competitors.count)")
+            StatTile(title: "自动夺回", value: engine.guardAuto ? "已开启" : "已关闭")
+        }
+    }
+
+    private var competitorsCard: some View {
+        Card("占用检测") {
+            if engine.competitors.isEmpty {
+                Label("未检测到 Meso / MesoHelper 等已知抢占者", systemImage: "checkmark.shield.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.green)
+                Text("如果语音键仍然没有反应，通常是蓝牙 GATT 会话卡住。使用下方“重置蓝牙并重连”，或先手动退出 Meso。")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(engine.competitors) { competitor in
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(competitor.name)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(competitor.detail)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Text("将被结束")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.red)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.06)))
+                }
+            }
+        }
+    }
+
+    private var controlCard: some View {
+        Card("管控策略") {
+            Toggle("检测到占用时自动夺回", isOn: Binding(
+                get: { engine.guardAuto },
+                set: { engine.setGuardAuto($0) }
+            ))
+            .toggleStyle(.switch)
+            .font(.system(size: 12, weight: .medium))
+            Text("开启后每 3 秒扫描一次；发现 Meso 等已知进程会结束它并重启本 App 语音栈。自动夺回不会重置蓝牙，10 秒内最多触发一次。")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+
+            Divider()
+
+            Toggle("强制释放时同时重置蓝牙", isOn: Binding(
+                get: { engine.resetBluetoothOnForce },
+                set: { engine.setResetBluetoothOnForce($0) }
+            ))
+            .toggleStyle(.switch)
+            .font(.system(size: 12, weight: .medium))
+            Text("蓝牙 GATT 会话卡住时，只杀进程往往不够；重置蓝牙可以清掉残留订阅。会短暂断开蓝牙耳机和遥控器。")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button {
+                    engine.restartVoiceMonitorOnly()
+                } label: {
+                    Label("仅重启语音监听", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .disabled(engine.guardBusy)
+
+                Button {
+                    showResetConfirm = true
+                } label: {
+                    Label("重置蓝牙并重连", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .buttonStyle(.bordered)
+                .disabled(engine.guardBusy)
+
+                Spacer()
+
+                if engine.guardBusy {
+                    ProgressView().controlSize(.small)
+                    Text("处理中…")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
+    private var explanationCard: some View {
+        Card("为什么语音键会被抢？") {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("语音键不在 HID 报告里，而是 BLE GATT 0x003F 的 indication。", systemImage: "1.circle.fill")
+                Label("macOS 同一时间只让一个订阅者拿到这条通道；Meso 的语音遥控器功能会抢先订阅。", systemImage: "2.circle.fill")
+                Label("它退出后 GATT 会话可能还挂在蓝牙栈里，所以按键仍然“没反应”。", systemImage: "3.circle.fill")
+                Label("强制释放会结束已知占用进程、重启本 App 监听，并可选重置蓝牙。", systemImage: "4.circle.fill")
+            }
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+
+            Divider()
+
+            Text("安全边界：只结束 Meso / MesoHelper 等已知语音占用进程，不会结束系统进程、输入法、浏览器或其它无关 App。")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private var forceMessage: String {
+        var text = "将结束 Meso / MesoHelper 等已知语音占用进程，重启本 App 的 GATT 监听和麦克风桥。"
+        if engine.resetBluetoothOnForce {
+            text += " 同时重置蓝牙，会短暂断开蓝牙耳机和遥控器；首次使用会请求蓝牙权限。"
+        }
+        text += " 不会结束系统进程、输入法或其他无关 App。"
+        return text
     }
 }
 
@@ -966,7 +1317,7 @@ struct SettingsView: View {
         Card("关于") {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Google TV Remote 1.0").font(.system(size: 12, weight: .medium))
+                    Text("Google TV Remote 1.3.0").font(.system(size: 12, weight: .medium))
                     Text("Chromecast 蓝牙遥控器 → macOS 按键映射 · Fn 云键")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)

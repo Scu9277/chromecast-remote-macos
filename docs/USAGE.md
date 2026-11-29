@@ -242,7 +242,54 @@ tail -20 ~/Library/Logs/RemoteMic.log
 
 ---
 
-## 9. 常见问题
+## 9. 语音管控（强制释放）
+
+普通按键正常、语音键没反应时，先看 App 侧边栏 **语音管控**。它显示当前语音通道所有权：
+**由本 App 独占**、**被其它进程占用**、**语音监听未运行**、**映射服务未启动**。
+
+已知占用者：`Meso` / `MesoHelper`（Meso 0.3.x 的语音遥控器功能会订阅同一颗遥控器的
+BLE ATVV 服务）。症状是 Meso 里能看到遥控器、语音键却不再触发 Fn；Meso 退出后残留的
+GATT 会话也可能让问题持续。
+
+### 9.1 一键强制释放
+
+点「强制释放语音通道」，确认后 App 会：
+
+1. 结束扫描到的 Meso / MesoHelper 进程（SIGTERM → SIGKILL）；
+2. `launchctl bootout + disable ac.meso.app.agent`；
+3. 重启本 App 的 0x003F 语音监听与麦克风桥；
+4. 如勾选「强制释放时同时重置蓝牙」，关闭再打开蓝牙，清掉残留 GATT 会话。
+   这会让蓝牙耳机和遥控器短暂断开，几秒后自动重连；首次会请求蓝牙权限。
+
+完成后卡片应回到绿色「语音通道由本 App 独占」。如果仍显示占用，点「刷新」或等待 3 秒；
+若是 `MesoHelper` root LaunchDaemon，App 无权结束，需在 Meso 设置里关闭或手动卸载。
+
+### 9.2 自动夺回（可选）
+
+「检测到占用时自动夺回」默认关闭。打开后 App 每 3 秒扫描一次；发现 Meso / MesoHelper
+就自动执行上述清理（**不会**自动重置蓝牙，避免反复断耳机），10 秒内最多触发一次。
+
+### 9.3 安全边界
+
+只定向清理 **Meso / MesoHelper 等已知语音占用进程**，不会结束系统进程、输入法、
+浏览器或其它无关 App。不要把它理解成“杀掉所有进程”的通用开关——macOS 上那样做会
+破坏输入法和系统服务。
+
+### 9.4 手动兜底
+
+不想用 App 时：
+
+```bash
+launchctl bootout gui/$(id -u)/ac.meso.app.agent 2>/dev/null || true
+launchctl disable gui/$(id -u)/ac.meso.app.agent 2>/dev/null || true
+pkill -x Meso 2>/dev/null || true
+pkill -x MesoHelper 2>/dev/null || true
+# 然后在系统设置里把蓝牙关掉再打开，遥控器会自动重连
+```
+
+---
+
+## 10. 常见问题
 
 | 现象 | 处理 |
 | --- | --- |
@@ -266,7 +313,7 @@ tail -20 ~/Library/Logs/RemoteMic.log
 
 ---
 
-## 10. 卸载
+## 11. 卸载
 
 ```bash
 ./scripts/uninstall.sh                        # 命令行 LaunchAgent

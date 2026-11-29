@@ -1,6 +1,10 @@
 import SwiftUI
 import AppKit
 
+extension Notification.Name {
+    static let gvtvShowVoiceGuard = Notification.Name("GVTVShowVoiceGuard")
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -41,8 +45,17 @@ struct GoogleTVRemoteApp: App {
         MenuBarExtra {
             Text(engine.isRunning ? "映射服务：运行中" : "映射服务：已停止")
             Text(engine.deviceConnected ? "设备：\(engine.deviceName)" : "设备：未连接")
+            Text("语音通道：\(engine.voiceGuardState.title)")
+            if !engine.competitors.isEmpty {
+                Text("占用：\(engine.competitors.map { "\($0.name)(\($0.pid))" }.joined(separator: "、"))")
+            }
             Divider()
             Button(engine.isRunning ? "停止" : "启动") { engine.toggleRunning() }
+            Button("打开语音管控") {
+                NotificationCenter.default.post(name: .gvtvShowVoiceGuard, object: nil)
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first?.makeKeyAndOrderFront(nil)
+            }
             Button("显示主窗口") {
                 NSApp.activate(ignoringOtherApps: true)
                 NSApp.windows.first?.makeKeyAndOrderFront(nil)
@@ -50,7 +63,9 @@ struct GoogleTVRemoteApp: App {
             Divider()
             Button("退出") { NSApp.terminate(nil) }
         } label: {
-            Image(systemName: engine.isRunning ? "av.remote.fill" : "av.remote")
+            Image(systemName: engine.voiceGuardState == .compromised
+                  ? "exclamationmark.shield.fill"
+                  : (engine.isRunning ? "av.remote.fill" : "av.remote"))
         }
         .menuBarExtraStyle(.menu)
     }

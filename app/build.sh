@@ -9,7 +9,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "== 编译 =="
+SDK_ARGS=()
+if [ -n "${GVTV_SDK:-}" ]; then
+  SDK_ARGS=(-sdk "$GVTV_SDK")
+fi
 swiftc -parse-as-library -O -swift-version 5 \
+  "${SDK_ARGS[@]}" \
   "$ROOT"/Sources/*.swift \
   -o "$BIN" \
   -framework SwiftUI -framework AppKit -framework IOKit -framework CoreGraphics
