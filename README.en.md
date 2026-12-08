@@ -20,7 +20,7 @@ to macOS actions, with an **Fn/Globe cloud key** for voice input and an optional
 ## Quick start
 
 ```bash
-git clone https://github.com/shangkouyou/chromecast-remote-macos.git gvtv-remote
+git clone https://github.com/Scu9277/chromecast-remote-macos.git gvtv-remote
 cd chromecast-remote-macos
 ./scripts/install-app.sh          # build + install the native app
 ./scripts/install-app-login.sh    # optional: open at login
@@ -36,6 +36,10 @@ Optional remote microphone (Chromecast/ATVV remotes only):
 ./scripts/install-mic.sh
 # select "BlackHole 2ch" as the microphone in your voice input app
 ```
+
+The bridge idles at ~0% CPU and ~6 MB RAM. v1.3.1 fixes an old log-pipe leak that could
+spin a core at 190%+ after sleep/wake; if you upgrade, restart it with
+`launchctl bootout gui/$(id -u)/com.gvtv.remote-mic` then `./scripts/install-mic.sh`.
 
 Full manual (Chinese): [docs/USAGE.md](docs/USAGE.md). Architecture and button table:
 [README.md](README.md). Third-party credits: [THIRD_PARTY.md](THIRD_PARTY.md).
