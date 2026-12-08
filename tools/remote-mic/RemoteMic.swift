@@ -277,6 +277,7 @@ final class VoiceLogSource {
     var onControl: (([UInt8]) -> Void)?
     var onAudio: (([UInt8]) -> Void)?
     private var process: Process?
+    private var pipe: Pipe?
     private var buffer = ""
     private var shouldRun = false
     private let pattern = try! NSRegularExpression(
@@ -292,22 +293,40 @@ final class VoiceLogSource {
             "subsystem == \"com.apple.bluetooth\" AND (eventMessage CONTAINS \"0x003C Characteristic Value\" OR eventMessage CONTAINS \"0x003F Characteristic Value\")",
         ]
         let pipe = Pipe()
+        self.pipe = pipe
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self, self.shouldRun else { return }
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            self?.feed(text)
+            // EOF（log stream 退出）时 Foundation 仍会反复唤醒 fd_monitoring。
+            // 必须摘掉 handler，否则会空转吃满一个 CPU 核。
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            self.feed(text)
         }
-        task.terminationHandler = { [weak self] _ in
+        task.terminationHandler = { [weak self, weak task] _ in
             DispatchQueue.main.async {
-                guard let self, self.shouldRun else { return }
+                guard let self, self.shouldRun, let task, self.process === task else { return }
                 self.process = nil
-                self.start()
+                self.cleanupPipe()
+                // 避免 log stream 立即失败时形成无间隔重启循环。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.shouldRun else { return }
+                    self.start()
+                }
             }
         }
-        try? task.run()
-        process = task
+        do {
+            try task.run()
+            process = task
+        } catch {
+            cleanupPipe()
+            log("日志源启动失败：\(error.localizedDescription)")
+        }
     }
 
     func restart() {
@@ -320,7 +339,14 @@ final class VoiceLogSource {
         process?.terminationHandler = nil
         process?.terminate()
         process = nil
+        cleanupPipe()
         buffer = ""
+    }
+
+    private func cleanupPipe() {
+        pipe?.fileHandleForReading.readabilityHandler = nil
+        try? pipe?.fileHandleForReading.close()
+        pipe = nil
     }
 
     private func feed(_ text: String) {
@@ -330,7 +356,7 @@ final class VoiceLogSource {
             buffer = String(buffer[buffer.index(after: newline)...])
             parse(line)
         }
-        if buffer.count > 16384 { buffer = "" }
+        if buffer.count > 16384 { buffer = String(buffer.suffix(16384)) }
     }
 
     private func parse(_ line: String) {
@@ -780,9 +806,11 @@ if options.duration > 0 {
 }
 
 let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
-    let rms: Double = 0
-    _ = rms
     lastHeartbeat = Date()
+    let now = Date()
+    // 空闲时不再每 5 秒写一行状态；语音会话中 5 秒一次，空闲 5 分钟一次。
+    guard sessionOpen || now.timeIntervalSince(lastReport) >= 300 else { return }
+    lastReport = now
     log("状态：会话=\(sessionOpen ? "开" : "关") 音频包=\(packets) 采样=\(samplesTotal)")
 }
 RunLoop.main.run()

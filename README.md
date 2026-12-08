@@ -393,6 +393,23 @@ Meso 里能看到遥控器、系统里语音键却不再触发 Fn。Meso 退出�
 > 首次使用「重置蓝牙」时 macOS 会请求蓝牙权限（`NSBluetoothAlwaysUsageDescription`），
 > 允许后才会真正关/开蓝牙。
 
+### 7.7 后台桥空闲时 CPU 很高？（v1.3.1）
+
+旧版 `RemoteMic` 在休眠唤醒或日志源重启后，可能残留已结束的 `log stream` 管道，
+`NSFileHandle` 在 EOF 上持续空转，表现为一个看起来“空闲”的进程占 190%+ CPU。
+v1.3.1 起：日志源退出时会关闭旧管道，重启前先清理；空闲时不再每 5 秒写状态，
+改为每 5 分钟一行。正常待机应为 **0.0% CPU、约 6 MB 内存**，不是内存大户。
+
+升级本机后台桥：
+
+```bash
+launchctl bootout gui/$(id -u)/com.gvtv.remote-mic 2>/dev/null || true
+./scripts/install-mic.sh
+```
+
+如果升级后仍看到旧进程，确认没有手动运行的 `RemoteMic` 叠加；不要用 `killall`
+误杀输入法或其它语音软件。
+
 ## 8. 自定义映射
 
 ### 8.1 动作写法

@@ -178,6 +178,11 @@ macOS 不会把它暴露成音频输入。需要三步：
 GVTV_AUDIO_DEVICE="Google TV 2ch" ./scripts/install-mic.sh
 ```
 
+> v1.3.1 起，后台桥空闲时 CPU 应接近 **0.0%**，日志每 5 分钟最多一行。
+> 旧版在休眠唤醒后可能残留 `log stream` 管道导致 190%+ CPU；执行
+> `launchctl bootout gui/$(id -u)/com.gvtv.remote-mic` 后重新
+> `./scripts/install-mic.sh` 即可。
+
 ### 7.3 在输入法里选麦克风
 
 把语音输入法的麦克风选为 **BlackHole 2ch** 或 **Google TV 2ch**，按住遥控器语音键
@@ -298,6 +303,7 @@ pkill -x MesoHelper 2>/dev/null || true
 | 语音键突然失灵 | 蓝牙关/开（清 GATT 订阅会话）；确认没有其它 GATT 客户端 |
 | 语音能转文字但电脑没声音 | 系统输出被设成了虚拟声卡；改回真实扬声器/耳机 |
 | 虚拟麦克风没声音 | `launchctl kickstart -k gui/$(id -u)/com.gvtv.remote-mic`；看日志是否重新“已启动” |
+| 后台桥空闲却占 190% CPU | v1.3.1 已修复日志管道泄漏；先 `launchctl bootout gui/$(id -u)/com.gvtv.remote-mic`，再 `./scripts/install-mic.sh` |
 | 戴蓝牙耳机后语音不上屏 | 输入法改用了耳机麦克风；运行 `./scripts/set-ime-mic.sh "Google TV 2ch"` 固定为虚拟麦克风 |
 | 休眠/唤醒后语音失效 | v1.0.2 已自动重启桥并修正路由；若仍失效，`launchctl kickstart -k …` 并附日志 |
 | 音量/静音无效 | 先 `test-media volume_up`；仍无效改用 `shell:osascript …` |
